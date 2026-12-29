@@ -14,6 +14,15 @@ See who is doing what, how far along they are, and how long is left.</p>
   <a href="https://mods.aidojo.si/mods/bekir1184--agent-crew--agent-crew/"><img src="https://raw.githubusercontent.com/karanb192/awesome-claude-code-mods/main/badges/bekir1184--agent-crew--agent-crew-validates.svg" alt="validates"></a>
 </p>
 
+## Background tasks and test runs
+
+This fork also gives a row, with the same progress bar and time estimate, to:
+
+- background shell commands, monitors, workflows and MCP tasks
+- Playwright, Jest and Vitest runs: passed, failed and total, with failing test names in the opened row
+
+Live test counts need the run to be in the background, because Claude Code hands over a foreground command's output only when it ends. A foreground run shows elapsed time and an estimate, then its counts. To always get live counts, add to your project's `CLAUDE.md`: `Run test suites with run_in_background: true.`
+
 ## Install
 
 ```

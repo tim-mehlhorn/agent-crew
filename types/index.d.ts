@@ -15,8 +15,35 @@ export type RecentTool = { label: string; failed?: boolean }
 /** A file an agent read or changed, for the details panel. */
 export type TouchedFile = { path: string; changed?: true }
 
+/** A background task or test run drawn as a crew row. */
+export type TaskKind = 'shell' | 'test' | 'monitor' | 'workflow' | 'mcp'
+export type Task = {
+  kind: TaskKind
+  /** The history key: past runs of the same command predict this one. */
+  key: string
+  command: string
+  /** The background task's output file, read for test progress. */
+  output?: string
+  /** False while a test run still holds the turn: it ends with its tool call. */
+  background: boolean
+}
+export type TestRun = {
+  passed: number
+  failed: number
+  skipped: number
+  total?: number
+  files?: number
+  /** Names of failing tests, as the runner printed them. */
+  failures: string[]
+  /** The runner printed its closing summary. */
+  finished?: true
+}
+
 export type Agent = {
   id: string
+  /** Set on a background task or test run; absent on an agent. */
+  task?: Task
+  tests?: TestRun
   /** The subagent type: Explore, Plan, general-purpose, a plugin's agent. */
   type: string
   description: string

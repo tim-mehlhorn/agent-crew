@@ -2,6 +2,7 @@
 // Text is not drawn here: the surface's own Text elements draw it, full size and in
 // your theme. This file only produces the crew member sprites and the progress bar.
 
+import { testCountsText, testProgressText, testsDone } from './tasks'
 import type { Activity, Agent, AgentStatus, Step, Tokens, TouchedFile } from '../types'
 
 // ── Palette (inside SVGs; colors that read on light and dark themes) ──
@@ -33,7 +34,8 @@ const C = {
 export function typeColor(type: string): string {
   if (type === 'Explore') return '#4C7DF0'
   if (type === 'Plan') return '#9466F7'
-  if (type === 'fork') return '#2FB67C'
+  if (type === 'fork' || type === 'test') return '#2FB67C'
+  if (type === 'shell' || type === 'monitor' || type === 'workflow' || type === 'mcp') return '#3E9BB5'
   return '#E08A2E'
 }
 
@@ -253,7 +255,7 @@ export function filesSummary(files: readonly TouchedFile[]): { changed: string[]
 // ── Estimates ────────────────────────────────────────────────
 // For each (type, model) the last 20 finished runs are kept: duration and request count.
 // The median, not the mean: one very long run doesn't skew the estimate.
-export type Sample = { ms: number; requests: number }
+export type Sample = { ms: number; requests: number; tests?: number }
 export type History = Record<string, Sample[]>
 const DEFAULT_MS = 60_000
 
@@ -277,7 +279,7 @@ export function modelShort(model: string): string {
   for (const m of ['haiku', 'sonnet', 'opus', 'fable']) if (model.includes(m)) return m
   return model || '?'
 }
-const historyKey = (a: Pick<Agent, 'type' | 'model'>) => `${a.type}|${modelShort(a.model)}`
+const historyKey = (a: Pick<Agent, 'type' | 'model' | 'task'>) => a.task?.key ?? `${a.type}|${modelShort(a.model)}`
 
 function percentile(sorted: number[], p: number): number {
   const i = (sorted.length - 1) * p
@@ -285,13 +287,14 @@ function percentile(sorted: number[], p: number): number {
   return sorted[lo] + (sorted[Math.ceil(i)] - sorted[lo]) * (i - lo)
 }
 
-export type Expectation = { ms: number; requests?: number; low?: number; high?: number; learned: boolean; durations?: number[] }
+export type Expectation = { ms: number; requests?: number; low?: number; high?: number; learned: boolean; durations?: number[]; tests?: number }
 
 export function expectation(a: Agent, h: History): Expectation {
   if (a.expectedMs) return { ms: a.expectedMs, learned: true }
   // The same type and model first; otherwise every model of the same type
   let samples = h[historyKey(a)] ?? []
-  if (samples.length === 0) samples = Object.entries(h).filter(([k]) => k.startsWith(`${a.type}|`)).flatMap(([, v]) => v)
+  // A command never borrows another command's run time
+  if (samples.length === 0 && !a.task) samples = Object.entries(h).filter(([k]) => k.startsWith(`${a.type}|`)).flatMap(([, v]) => v)
   if (samples.length === 0) return { ms: DEFAULT_MS, learned: false }
   const durations = samples.map(s => s.ms).sort((x, y) => x - y)
   const requests = samples.map(s => s.requests).filter(n => n > 0).sort((x, y) => x - y)
@@ -302,6 +305,7 @@ export function expectation(a: Agent, h: History): Expectation {
     high: samples.length >= 3 ? percentile(durations, 0.75) : undefined,
     learned: true,
     durations,
+    tests: [...samples].reverse().find(s => s.tests)?.tests,
   }
 }
 
@@ -313,7 +317,7 @@ export function sanitizeHistory(raw: unknown): History {
     if (!Array.isArray(samples)) continue
     const ok = samples
       .filter((x): x is Sample => !!x && typeof x === 'object' && Number.isFinite((x as Sample).ms) && (x as Sample).ms > 0)
-      .map(x => ({ ms: x.ms, requests: Number.isFinite(x.requests) ? x.requests : 0 }))
+      .map(x => ({ ms: x.ms, requests: Number.isFinite(x.requests) ? x.requests : 0, ...(Number.isFinite(x.tests) ? { tests: x.tests } : {}) }))
       .slice(-20)
     if (ok.length) out[key] = ok
   }
@@ -322,7 +326,9 @@ export function sanitizeHistory(raw: unknown): History {
 
 export function learn(h: History, a: Agent, sample: Sample): History {
   const k = historyKey(a)
-  return { ...h, [k]: [...(h[k] ?? []), sample].slice(-20) }
+  const { [k]: own = [], ...rest } = h
+  // Commands make many keys: the ones learned longest ago go first
+  return { ...Object.fromEntries(Object.entries(rest).slice(-99)), [k]: [...own, sample].slice(-20) }
 }
 
 /**
@@ -335,7 +341,7 @@ export function learn(h: History, a: Agent, sample: Sample): History {
  * - stretch: no run in the history lasted this long; extend by a quarter of the time so far.
  * Within the typical time, the model request count refines the time-based guess.
  */
-export type Remaining = { ms: number; basis: 'expected' | 'steps' | 'history' | 'stretch'; revised: boolean }
+export type Remaining = { ms: number; basis: 'expected' | 'tests' | 'steps' | 'history' | 'stretch'; revised: boolean }
 
 export function remaining(a: Agent, now: number, h: History): Remaining {
   const elapsed = Math.max(0, now - a.startedAt)
@@ -345,6 +351,12 @@ export function remaining(a: Agent, now: number, h: History): Remaining {
     if (doneUnits > 0) return { ms: Math.max(1000, (elapsed / doneUnits) * (steps.total - doneUnits)), basis: 'steps', revised: false }
   }
   const e = expectation(a, h)
+  // Test counts beat the clock: the runner's total, or else the last run's
+  if (a.tests) {
+    const done = testsDone(a.tests)
+    const total = a.tests.total ?? e.tests
+    if (total && done > 0 && done <= total) return { ms: Math.max(1000, (elapsed / done) * (total - done)), basis: 'tests', revised: false }
+  }
   let timeLeft: number
   let basis: Remaining['basis'] = 'expected'
   if (elapsed <= e.ms) {
@@ -394,6 +406,7 @@ export function estimateText(a: Agent, now: number, h: History): { main: string;
   const e = expectation(a, h)
   const extra =
     r.basis === 'steps' ? 'from steps'
+    : r.basis === 'tests' ? 'from tests'
     : r.revised ? 're-estimated'
     : !e.learned ? 'first estimate'
     : e.low !== undefined && e.high !== undefined ? `usually ${formatDuration(e.low)}–${formatDuration(e.high)}`
@@ -533,8 +546,11 @@ export const QUIET_MS = 120_000
  * `alert` asks the row to draw the main part in the warning color.
  */
 export function doingText(a: Agent, now: number, runningHelpers: number): { main: string; extra: string; alert?: boolean } {
-  if (a.status !== 'running') return { main: statusLabel(a), extra: '' }
+  if (a.status !== 'running') return { main: statusLabel(a), extra: a.tests ? testCountsText(a.tests) : '' }
   if (a.waitingFor) return { main: 'Needs approval', extra: a.waitingFor, alert: true }
+  // A task makes no events of its own, so silence and slowness say nothing about it
+  if (a.tests) return { main: testProgressText(a.tests), extra: a.tests.failed ? `${a.tests.failed} failed` : a.target, ...(a.tests.failed ? { alert: true } : {}) }
+  if (a.task) return { main: a.task.kind === 'monitor' ? 'Watching' : 'Running', extra: a.target }
   const steps = stepSummary(a)
   const shown = shownActivity(a, now)
   const helpers = runningHelpers > 0 ? `waiting on ${runningHelpers} helper${runningHelpers > 1 ? 's' : ''}` : ''
@@ -556,16 +572,19 @@ export function headline(list: readonly Agent[], now: number): string {
     const trouble = list.filter(a => a.status === 'failed' || a.status === 'cancelled').length
     return trouble ? `Finished, ${trouble} didn't complete` : 'All done'
   }
-  const top = running.filter(a => !isHelper(a))
+  const top = running.filter(a => !isHelper(a) && !a.task)
+  const tasks = running.filter(a => a.task)
   const helperText = helpers ? `, ${helpers} helper${helpers > 1 ? 's' : ''} working` : ''
   const approvals = running.filter(a => a.waitingFor).length
   if (approvals) return `${approvals} agent${approvals > 1 ? 's need' : ' needs'} your approval`
-  if (top.length === 1) {
+  const taskText = tasks.length ? `${tasks.length} task${tasks.length > 1 ? 's' : ''} running` : ''
+  if (top.length === 0 && taskText) return tasks.length === 1 ? `${tasks[0]!.description}: ${doingText(tasks[0]!, now, 0).main.toLowerCase()}` : taskText
+  if (top.length === 1 && !taskText) {
     const a = top[0]
     const d = doingText(a, now, 0)
     return `${a.description}: ${d.main.toLowerCase()}${helperText}`
   }
-  return `${top.length} agents working${helperText}`
+  return `${top.length} agent${top.length > 1 ? 's' : ''} working${helperText}${taskText ? `, ${taskText}` : ''}`
 }
 
 /** The one-line summary for Claude Code's status line, shown while the crew is hidden. */

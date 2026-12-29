@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Activity, Agent, AgentStatus, RecentTool, Step, Tokens, TouchedFile } from '../types'
+import type { Activity, Agent, AgentStatus, RecentTool, Step, TaskKind, TestRun, Tokens, TouchedFile } from '../types'
 import {
   QUIET_TOOLS, SPRITE_CELLS, SPRITE_H, SPRITE_W, STALE_MS, activityOf, addUsage, barSvg, capAgents, clip, costOf, formatCost,
   crewSummary, doingText, emptyTokens, statusLabel, fileOf, filesSummary, withFiles, estimateText, formatDuration, formatTokens, workTokens, tokenText, sumTokens, cacheIsNotable, headerSvg, headline, layout,
@@ -9,6 +9,7 @@ import {
   tree, typeColor, typeLabel, withActivity, withStepCreated, withStepUpdated,
 } from './draw'
 import type { History, Layout } from './draw'
+import { commandKey, isTestCommand, kindOf, outputOf, parseNotifications, parseTests, testsDone } from './tasks'
 
 // ── State ────────────────────────────────────────────────────
 // Everything a drawing reads lives in $.state: it survives a hot reload, and a write redraws
@@ -230,7 +231,7 @@ export const register: Register = (on, options) => {
     const before = await read($, agents)
     // "Hide" hides this crew: when a new crew starts with nobody running, the stage comes back
     // A new crew starts open: the rows show until you fold them away with the title's arrow
-    if (!before.some(a => a.status === 'running')) {
+    if (!before.some(a => a.status === 'running' && !a.task)) {
       await update($, hidden, () => false)
   await update($, collapsed, () => false)
       const folded = await read($, collapsed)
@@ -251,8 +252,10 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     // A main-loop call (no agentId) belongs to the title row while the main turn runs
     const id = e.agentId ?? (mainTurn !== null ? MAIN_ID : undefined)
-    if (id === undefined || (id !== MAIN_ID && !known.has(id))) return next(e)
     const input = e as unknown as Record<string, unknown>
+    // Background tasks and test runs get rows of their own, whoever started them
+    const run = () => (TASK_TOOLS.has(e.tool) ? runTask($, e.tool, input, () => next(e)) : next(e))
+    if (id === undefined || (id !== MAIN_ID && !known.has(id))) return run()
     const p = pendingFor(id)
     if (!QUIET_TOOLS.has(e.tool)) {
       const target = targetOf(e.tool, input)
@@ -260,7 +263,7 @@ export const register: Register = (on, options) => {
       p.target = target
       p.tools += 1
       // Awaited only to see the outcome: no `$` call, so the tool runs exactly as it would
-      const result = await next(e)
+      const result = await run()
       const q = pendingFor(id)
       q.approval = null // the call went ahead, so any approval it waited for was answered
       ;(q.recent ??= []).push({ label: clip(`${e.tool} ${target}`.trim(), 80), ...(failed(result) ? { failed: true } : {}) })
@@ -274,7 +277,7 @@ export const register: Register = (on, options) => {
       p.steps = stepsFromTodos(input.todos)
       p.stepOps = []
     }
-    const result = await next(e)
+    const result = await run()
     // The ticker may have flushed the buffer meanwhile: take it again
     const q = pendingFor(id)
     if (e.tool === 'TaskCreate') {
@@ -356,6 +359,7 @@ export const register: Register = (on, options) => {
 
   // 4) A subagent finished: done, failed or cancelled (rare, so written right away)
   on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) await dropForeground($, undefined)
     // The main turn ended: its record keeps the turn's final numbers, which the thin line shows
     if (e.agentId === undefined && mainTurn !== null && e.turnId === mainTurn) {
       mainTurn = null
@@ -368,6 +372,7 @@ export const register: Register = (on, options) => {
     }
     const id = e.agentId
     if (id === undefined || !known.has(id)) return next(e)
+    await dropForeground($, id)
     const now = await $.clock.now()
     const status: AgentStatus = e.reason === 'answer' ? 'done' : e.reason === 'aborted' ? 'cancelled' : 'failed'
     const buffered = pending.get(id)
@@ -393,8 +398,17 @@ export const register: Register = (on, options) => {
 
   // 5) A new message: the finished crew leaves the stage
   on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind === 'task-notification') {
+      for (const n of parseNotifications(e.text)) await finishTask($, n.id, n.status).catch(() => undefined)
+    }
     if (e.origin.kind !== 'composer') return next(e)
     const list = await read($, agents)
+    const staying = list.filter(a => a.task && a.status === 'running')
+    if (staying.length && staying.length < list.length && !list.some(a => !a.task && a.status === 'running')) {
+      await update($, agents, l => l.filter(a => a.task && a.status === 'running'))
+      known.clear()
+      for (const a of staying) known.add(a.id)
+    }
     if (list.length && !list.some(a => a.status === 'running')) {
       demoOnStage = false
       await update($, agents, () => [])
@@ -406,6 +420,13 @@ export const register: Register = (on, options) => {
     }
     const open = await read($, expanded)
     if (open.length) await update($, expanded, () => [])
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // At the end of a turn the engine lists what is still running in the background: tasks the
+  // crew hadn't seen join it, and ones no longer listed are over
+  on('classic.Stop', async ($, e, next) => {
+    await syncTasks($, e.background_tasks).catch(() => undefined)
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -456,7 +477,7 @@ export const register: Register = (on, options) => {
     const L = layout(e.props.bodyColumns || e.viewport?.columns || 120, !!Svg, showCost)
     const barPx = L.barCells * 8
 
-    const runningHelpers = (id: string) => list.filter(a => a.parentId === id && a.status === 'running').length
+    const runningHelpers = (id: string) => list.filter(a => !a.task && a.parentId === id && a.status === 'running').length
     const { anyRunning, hasCrew, right, own, said, ownModel } = titleFacts(list, m, now)
     const isCollapsed = await read($, collapsed)
     const isMinimized = await read($, minimized)
@@ -552,7 +573,7 @@ export const register: Register = (on, options) => {
       const toggle = () => setOpen($, a.id, !isOpen)
       const line = Svg
         ? desktopRow({ Box, Text, Svg, Button }, row, L, barPx, now, toggle, () => dismissAgent($, a.id))
-        : terminalRow({ Box, Text, Button }, row, L, toggle, ROW_KEYS[index])
+        : terminalRow({ Box, Text, Button }, row, L, toggle, ROW_KEYS[index], () => dismissAgent($, a.id))
       // Every row lives in the same wrapper, open or not, so a toggle never rebuilds the row.
       // Open, the wrapper frames the row and its details in dashed yellow.
       return (
@@ -596,7 +617,7 @@ export const register: Register = (on, options) => {
       )
     }
     const { working, hasCrew, right, own, said, ownModel } = titleFacts(list, m, now)
-    const runningHelpers = (id: string) => list.filter(a => a.parentId === id && a.status === 'running').length
+    const runningHelpers = (id: string) => list.filter(a => !a.task && a.parentId === id && a.status === 'running').length
     const title = (
       <Box key="title" flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between" alignItems="center">
@@ -658,7 +679,7 @@ function sideCard({ Box, Text, Svg, Button }: Els, r: RowData, cols: number, now
     <Button key={`open-${a.id}`} label={isOpen ? '▾' : '▸'} hotkey={hotkey} plain onPress={onToggle} />
   )
   // A finished agent can be sent off the stage
-  const close = running ? null : Svg ? (
+  const close = running && !a.task ? null : Svg ? (
     <Button key={`close-${a.id}`} label="✕" role="dismiss" dimColor hover={{ dimColor: false }} onPress={onDismiss} />
   ) : (
     <Button key={`close-${a.id}`} label="✕" plain dimColor onPress={onDismiss} />
@@ -769,12 +790,12 @@ function desktopRow({ Box, Text, Svg, Button }: Els, r: RowData, L: Layout, barP
       ) : null}
       {/* The disclosure arrow ends the row: a button, so it works by click and by keyboard */}
       <Button key={`open-${a.id}`} label={isOpen ? '▾' : '▸'} dimColor hover={{ dimColor: false }} onPress={onToggle} />
-      {running ? null : <Button key={`close-${a.id}`} label="✕" role="dismiss" dimColor hover={{ dimColor: false }} onPress={onDismiss} />}
+      {running && !a.task ? null : <Button key={`close-${a.id}`} label="✕" role="dismiss" dimColor hover={{ dimColor: false }} onPress={onDismiss} />}
     </Box>
   )
 }
 
-function terminalRow({ Box, Text, Button }: Els, r: RowData, L: Layout, onToggle: () => void, hotkey: string | undefined) {
+function terminalRow({ Box, Text, Button }: Els, r: RowData, L: Layout, onToggle: () => void, hotkey: string | undefined, onDismiss: () => void) {
   const { a, depth, isOpen, share, est, doing, color } = r
   const helper = depth > 0
   const taskCells = Math.max(8, L.task - (helper ? depth * 3 + 1 : 0) - (isOpen ? 2 : 0))
@@ -801,6 +822,7 @@ function terminalRow({ Box, Text, Button }: Els, r: RowData, L: Layout, onToggle
       ) : (
         <Button key={`open-${a.id}`} label={isOpen ? '▾' : '▸'} plain onPress={onToggle} />
       )}
+      {a.task ? <Button key={`close-${a.id}`} label="✕" plain dimColor onPress={onDismiss} /> : null}
     </Box>
   )
 }
@@ -838,6 +860,7 @@ function detailsPanel({ Box, Text }: Els, r: RowData, now: number, indent: numbe
   const { a, est, doing } = r
   const t = a.tokens
   const elapsed = (a.endedAt ?? now) - a.startedAt
+  if (a.task) return taskPanel({ Box, Text }, r, elapsed, indent)
   return (
     <Box key={`${a.id}-details`} flexDirection="column" paddingLeft={indent}>
       <Text>
@@ -887,6 +910,36 @@ function detailsPanel({ Box, Text }: Els, r: RowData, now: number, indent: numbe
   )
 }
 
+/** The panel under a task's row: its command, and a test run's counts and failures. */
+function taskPanel({ Box, Text }: Els, { a, est }: RowData, elapsed: number, indent: number) {
+  const t = a.tests
+  return (
+    <Box key={`${a.id}-details`} flexDirection="column" paddingLeft={indent}>
+      <Text>
+        <Text color="subtle">Command </Text>
+        <Text>{a.task!.command}</Text>
+      </Text>
+      {t ? (
+        <Text>
+          <Text color="subtle">Tests   </Text>
+          <Text>{`${t.passed} passed · ${t.failed} failed · ${t.skipped} skipped${t.total ? ` · ${t.total} total` : ''}`}</Text>
+        </Text>
+      ) : null}
+      {(t?.failures ?? []).map((name, i) => (
+        <Text key={`${a.id}-fail-${i}`} wrap="truncate-end">
+          <Text color="error">{'  ✘ '}</Text>
+          <Text>{name}</Text>
+        </Text>
+      ))}
+      <Text>
+        <Text color="subtle">Run     </Text>
+        <Text>{`${formatDuration(elapsed)} elapsed`}</Text>
+        <Text color="subtle">{a.status === 'running' && est.main ? `  ·  ${est.main}${est.extra ? ` (${est.extra})` : ''}` : ''}</Text>
+      </Text>
+    </Box>
+  )
+}
+
 /** The files the agent changed and read, newest first; each list cut to the panel's width. */
 function fileLines({ Text }: Els, a: Agent) {
   if (!a.files?.length) return null
@@ -903,6 +956,7 @@ function fileLines({ Text }: Els, a: Agent) {
 
 /** The token column: new tokens, plus the ≈ cost when costs are on. */
 function tokenCell(a: Agent): string {
+  if (a.task) return ''
   const tokens = tokenText(a.tokens)
   if (!showCost) return tokens
   const cost = costOf(a.model, a.tokens)
@@ -969,7 +1023,8 @@ function applyPending(a: Agent, p: Pending | undefined, now: number): Agent {
  * silence alone (STALE_MS) retire an agent.
  */
 function verdict(a: Agent, now: number, listed: Map<string, string> | null): AgentStatus | null {
-  if (a.demo) return null
+  // A task is not in the agent list: its notification or the Stop event ends it
+  if (a.demo || a.task) return null
   if (listed) {
     const status = listed.get(a.id)
     if (status === undefined) return now - a.seenAt > GONE_MS ? 'cancelled' : null
@@ -1030,7 +1085,7 @@ function titleFacts(list: readonly Agent[], m: Agent | null, now: number) {
   // What the title says: an approval a subagent waits on first, then Claude's own work, then the crew's state
   const crewAsks = list.some(a => a.status === 'running' && a.waitingFor)
   // Claude waiting on the subagents it started (the Agent tool shows no activity of its own)
-  const waitsOn = list.filter(a => !a.parentId && a.status === 'running').length
+  const waitsOn = list.filter(a => !a.task && !a.parentId && a.status === 'running').length
   const idle = working && (working.activity === 'thinking' || working.activity === 'starting') && !working.waitingFor
   const own = !working || crewAsks ? null : idle && waitsOn ? { main: 'Waiting', extra: `on ${waitsOn} agent${waitsOn > 1 ? 's' : ''}`, alert: false } : doingText(working, now, 0)
   // Claude's own model sits beside the title while it works
@@ -1137,6 +1192,7 @@ function rowsOf(el: unknown): number {
 /** The ✕ on a finished agent: it leaves the stage, and the pane closes once nobody is left. */
 async function dismissAgent($: EngineInterface, id: string) {
   folds.delete(id)
+  dismissed.add(id)
   await update($, agents, list => list.filter(a => a.id !== id))
   await update($, expanded, ids => ids.filter(x => x !== id))
   known.delete(id)
@@ -1175,6 +1231,8 @@ async function tick($: EngineInterface) {
   const own = buffered.get(MAIN_ID)
   buffered.delete(MAIN_ID)
   if (own) await update($, main, m => (m && m.status === 'running' ? applyPending(m, own, now) : m))
+
+  if (ticks % 2 === 0) await readTests($)
 
   const before = await read($, agents)
   // A just-spawned agent may not be in the state yet: its buffer waits for the next tick
@@ -1220,10 +1278,153 @@ async function tick($: EngineInterface) {
   setStatus($, isHidden ? statusText(after, now, history, showCost ? sumCost(after) : null) : undefined)
 }
 
+// ── Background tasks and test runs ───────────────────────────
+const TASK_TOOLS = new Set(['Bash', 'Monitor', 'Workflow', 'TaskStop'])
+/** Output past this is read from its tail only. */
+const TAIL_BYTES = 1_000_000
+/** The size of each task's output when last parsed. */
+const outputSizes = new Map<string, number>()
+/** Running tasks the person sent off the stage: the engine still lists them, the crew doesn't. */
+const dismissed = new Set<string>()
+
+function newTask(id: string, kind: TaskKind, command: string, description: string, now: number, background: boolean, parentId: string | undefined, output?: string): Agent {
+  const text = redact(command.replace(/\s+/g, ' ').trim())
+  return {
+    id, type: kind, description: clip(redact((description || command).replace(/\s+/g, ' ').trim()), 80), model: '',
+    status: 'running', activity: kind === 'mcp' ? 'web' : kind === 'monitor' ? 'searching' : 'running', target: clip(text, 160),
+    activityAt: now, seenAt: now, startedAt: now, tokens: emptyTokens(), tools: 0, requests: 0, parentId,
+    task: { kind, key: commandKey(kind, command), command: clip(text, 400), background, ...(output ? { output } : {}) },
+  }
+}
+
+async function addTask($: EngineInterface, task: Agent) {
+  known.add(task.id)
+  await update($, agents, list => capAgents([...list.filter(a => a.id !== task.id), task]))
+  startTicker($)
+  await openPane($).catch(() => undefined)
+}
+
+async function removeTask($: EngineInterface, id: string) {
+  known.delete(id)
+  await update($, agents, list => list.filter(a => a.id !== id))
+}
+
+/**
+ * Runs a tool call that may start, be, or stop a task. The call itself runs exactly as it would:
+ * an error in the bookkeeping is dropped, never passed on to it.
+ */
+async function runTask<R>($: EngineInterface, tool: string, input: Record<string, unknown>, call: () => Promise<R>): Promise<R> {
+  const str = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '')
+  const owner = typeof input.agentId === 'string' ? input.agentId : undefined
+  const command = str('command')
+  // A test run that holds the turn gets its row before it starts
+  const isTest = tool === 'Bash' && isTestCommand(command)
+  const early = isTest && input.run_in_background !== true ? `fg-${str('tool_use_id')}` : undefined
+  if (early) {
+    await (async () => addTask($, newTask(early, 'test', command, str('description'), await $.clock.now(), false, owner)))().catch(() => undefined)
+  }
+  const result = await call()
+  await (async () => {
+    const r = result as { isError?: boolean; deny?: string; result?: Record<string, unknown> }
+    const out = (r.result && typeof r.result === 'object' ? r.result : {}) as Record<string, unknown>
+    const field = (k: string) => (typeof out[k] === 'string' ? (out[k] as string) : '')
+    const now = await $.clock.now()
+    if (tool === 'TaskStop') {
+      const id = str('task_id') || str('shell_id') || field('task_id')
+      if (id && !r.isError && !r.deny) await finishTask($, id, 'cancelled')
+    } else if (tool === 'Bash') {
+      const id = field('backgroundTaskId')
+      if (id) {
+        const started = early ? (await read($, agents)).find(a => a.id === early)?.startedAt : undefined
+        if (early) await removeTask($, early)
+        const task = newTask(id, isTest ? 'test' : 'shell', command, str('description'), started ?? now, true, owner, field('backgroundOutputPath'))
+        await addTask($, task)
+      } else if (early) {
+        if (r.deny !== undefined) return removeTask($, early)
+        const tests = parseTests(outputOf(result))
+        if (tests) await update($, agents, list => list.map(a => (a.id === early ? { ...a, tests } : a)))
+        await finishTask($, early, r.isError ? 'failed' : 'done')
+      }
+    } else if (!r.isError && !r.deny) {
+      const id = field('taskId')
+      const kind: TaskKind = tool === 'Monitor' ? 'monitor' : 'workflow'
+      const what = command || str('name') || field('workflowName') || str('description') || tool
+      if (id) await addTask($, newTask(id, kind, what, str('description') || field('summary') || field('workflowName'), now, true, owner))
+    }
+  })().catch(() => undefined)
+  return result
+}
+
+/** A test run still in the foreground when its turn ends was interrupted: it never returns. */
+async function dropForeground($: EngineInterface, owner: string | undefined) {
+  const list = await read($, agents)
+  for (const a of list) if (a.task && !a.task.background && a.status === 'running' && a.parentId === owner) await finishTask($, a.id, 'cancelled')
+}
+
+/** The test run a task's output file shows, or null when there is none or it hasn't grown. */
+async function testsIn($: EngineInterface, a: Agent): Promise<TestRun | null> {
+  const path = a.task?.output
+  if (!path) return null
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (!stat || stat.size === outputSizes.get(a.id)) return null
+  const offset = Math.max(0, stat.size - TAIL_BYTES)
+  const text = await (offset ? $.fs.read(path, { offset, length: stat.size - offset }) : $.fs.read(path)).catch(() => null)
+  if (typeof text !== 'string') return null
+  outputSizes.set(a.id, stat.size)
+  const tests = parseTests(text)
+  // The head of a long output is gone: keep the total it announced
+  return tests && offset && a.tests?.total && !tests.total ? { ...tests, total: a.tests.total } : tests
+}
+
+async function readTests($: EngineInterface) {
+  for (const a of await read($, agents)) {
+    if (a.status !== 'running' || !a.task?.output) continue
+    const tests = await testsIn($, a)
+    if (tests) await update($, agents, list => list.map(x => (x.id === a.id ? { ...x, tests } : x)))
+  }
+}
+
+/** Ends a task with its outcome, after one last look at its output. A later report corrects it. */
+async function finishTask($: EngineInterface, id: string, status: AgentStatus) {
+  const a = (await read($, agents)).find(x => x.id === id)
+  if (!a?.task || (a.status !== 'running' && !a.retired)) return
+  outputSizes.delete(id)
+  const tests = (await testsIn($, a)) ?? a.tests
+  const now = await $.clock.now()
+  // A suite with failing tests failed, whatever the shell's exit code said (a pipe hides it)
+  const outcome: AgentStatus = status === 'done' && tests?.failed ? 'failed' : status
+  const finished: Agent = { ...a, tests, status: outcome, endedAt: a.endedAt ?? now, retired: undefined, waitingFor: undefined }
+  await update($, agents, list => list.map(x => (x.id === id ? finished : x)))
+  outputSizes.delete(id)
+  // Already learned when the Stop event closed it
+  if (!a.retired && (outcome === 'done' || tests?.finished)) await remember($, finished, finished.endedAt! - finished.startedAt)
+}
+
+type InFlight = { id: string; type: string; description: string; command?: string; name?: string; tool?: string }
+
+async function syncTasks($: EngineInterface, listed: readonly InFlight[] | undefined) {
+  if (!listed) return
+  const list = await read($, agents)
+  const now = await $.clock.now()
+  for (const t of listed) {
+    const kind = kindOf(t.type)
+    if (!kind || dismissed.has(t.id) || list.some(a => a.id === t.id)) continue
+    const command = t.command ?? t.name ?? t.tool ?? t.description
+    await addTask($, newTask(t.id, kind === 'shell' && isTestCommand(command) ? 'test' : kind, command, t.description, now, true, undefined))
+  }
+  const ids = new Set(listed.map(t => t.id))
+  for (const a of list) {
+    if (!a.task?.background || a.status !== 'running' || ids.has(a.id)) continue
+    await finishTask($, a.id, 'done')
+    // Its own notification may still arrive with the real outcome
+    await update($, agents, l => l.map(x => (x.id === a.id ? { ...x, retired: true as const } : x)))
+  }
+}
+
 /** Learns a finished run. Re-reads the store first, so two open sessions don't overwrite each other. */
 async function remember($: EngineInterface, agent: Agent, ms: number) {
   const stored = sanitizeHistory(await $.store.get('history').catch(() => null))
-  history = learn(stored, agent, { ms, requests: agent.requests })
+  history = learn(stored, agent, { ms, requests: agent.requests, ...(agent.tests?.finished ? { tests: testsDone(agent.tests) } : {}) })
   await $.store.set('history', history).catch(() => undefined)
 }
 
